@@ -99,6 +99,10 @@
 			"Reason": "{type} {class} ambition",
 			"Notify": "{actors} {action} {type} {class} ambition!"
 		},
+		"RollDialog": {
+			"Target": "Final target",
+			"BaseTarget": "Base target"
+		},
 		"RollStats": {
 			"Title": "Roll Statistics",
 			"Tabs": {

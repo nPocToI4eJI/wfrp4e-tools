@@ -1342,8 +1342,6 @@ class AuditLogs extends HandlebarsApplicationMixin(ApplicationV2) {
 			context.user = foundry.utils.deepClone(this.users.find(u => u.id == partId));
 			context.user.log.forEach(l => {
 				//Определение времени, прошедшего от внесённого изменения
-				let difference = game.wfrp4e.tools.timeDifference(Date.now(), l.time);
-				l.timeDifference = [difference.days ? difference.days + " " + game.i18n.localize("WFRP4E.Tools.AuditLogs.Dialog.Times.Days") : null, difference.hours ? difference.hours + " " + game.i18n.localize("WFRP4E.Tools.AuditLogs.Dialog.Times.Hours") : null, difference.minutes ? difference.minutes + " " + game.i18n.localize("WFRP4E.Tools.AuditLogs.Dialog.Times.Minutes") : null, (difference.seconds || 0) + " " + game.i18n.localize("WFRP4E.Tools.AuditLogs.Dialog.Times.Seconds")].filter(Boolean);
 				l.timeString = new Date(l.time).toLocaleString();
 				//Нормализация параметров
 				if (l.actor) {
@@ -1698,6 +1696,16 @@ class AuditLogs extends HandlebarsApplicationMixin(ApplicationV2) {
 					string = game.i18n.localize("Token") + ": " + game.i18n.localize("Name");
 					break;
 				};
+				//Изображение
+				case "img": {
+					string = game.i18n.localize("Image");
+					break;
+				};
+				//Изображение токена
+				case "prototypeToken.texture.src": {
+					string = game.i18n.localize("Image");
+					break;
+				};
 				//Судьба
 				case "system.status.fate.value": {
 					string = game.i18n.localize("Fate");
@@ -1776,6 +1784,11 @@ class AuditLogs extends HandlebarsApplicationMixin(ApplicationV2) {
 				//Описание
 				case "system.description.value": {
 					string = game.i18n.localize("Description");
+					break;
+				};
+				//Спецификация свойства или особенности предмета
+				case "system.specification.value": {
+					string = game.i18n.localize("Specification");
 					break;
 				};
 				//Количество
@@ -3427,7 +3440,8 @@ class Audio {
 	static #getAudioOutput() {
 		if (!this.#audioCtx) {
 			let AudioContextClass = window.AudioContext || window.webkitAudioContext;
-			this.#audioCtx = foundry.audio?.AudioHelper?.context || new AudioContextClass();
+			//Используем разблокированный контекст Foundry, подключаясь напрямую к его выходу
+			this.#audioCtx = game.audio.interface || new AudioContextClass();
 
 			//Лимитер для предотвращения клиппинга и резких ударов по ушам при усилении тихих звуков
 			this.#compressor = this.#audioCtx.createDynamicsCompressor();
@@ -3438,7 +3452,6 @@ class Audio {
 			this.#compressor.release.setValueAtTime(0.15, this.#audioCtx.currentTime);
 			this.#compressor.connect(this.#audioCtx.destination);
 		};
-		if (this.#audioCtx.state === "suspended") {this.#audioCtx.resume()};
 		return {ctx: this.#audioCtx, destination: this.#compressor};
 	};
 
@@ -3492,7 +3505,7 @@ class Audio {
 			};
 			return entry;
 		} catch (err) {
-			console.warn(...debugMessage, "Audio getNormalizedAudio failed, fallback to standard play:", src, err);
+			if (game.settings.get("wfrp4e-tools", "debug")) {console.debug(...debugMessage, "Audio getNormalizedAudio error", src, err)};
 			return null;
 		};
 	};
@@ -3500,12 +3513,12 @@ class Audio {
 	/**
 	 * Локальное воспроизведение звука на клиенте текущего пользователя с защитой от спама/клиппинга
 	 *
-	 * @param {Object} context Контекст звука { category, keys, delay, volume }
+	 * @param {Object} context Контекст звука { file, category, keys, delay, volume }
 	 */
 	static playLocal(context) {
 		try {
 			//Если контекста нет или звуки отключены предотвращает выполнение
-			if (!context || !game.settings.get("wfrp4e-tools", "enableSounds")) {return};
+			if (!context?.file || !game.settings.get("wfrp4e-tools", "enableSounds")) {return};
 			//Выполнение звука
 			let executePlay = async () => {
 				//Текущее время
@@ -3517,18 +3530,13 @@ class Audio {
 				if (now - lastTime < 120) {return};
 				//Звук добовляется в список текущих
 				this.#cooldowns.set(cooldownKey, now);
-				//Определение звукового файла
-				let file = this.resolveSoundFile(context.category, context.keys);
-				if (!file) {
-					if (game.settings.get("wfrp4e-tools", "debug")) {
-						console.debug(...debugMessage, `${game.i18n.localize("WFRP4E.Tools.Sounds.Miss")}: [${context.category}]`, context.keys);
-					};
-					return;
-				};
-				//Учитываем ползунок громкости модуля И глобальный ползунок «Интерфейс» самого Foundry
-				let baseVolume = Math.min(Math.max((context.volume ?? 1) * (game.settings.get("wfrp4e-tools", "soundsVolume") ?? 0.8) * (game.settings.get("core", "globalInterfaceVolume") ?? 1.0), 0), 1);
+				let file = context.file;
+				//Громкость клиента задаёт ползунок Tools. Множитель события сохраняет баланс эффектов
+				let moduleVolume = game.settings.get("wfrp4e-tools", "soundsVolume") ?? 0.8;
+				let baseVolume = Math.clamp((context.volume ?? 1) * moduleVolume, 0, 1);
 				if (baseVolume <= 0) {return};
-				//Нормализация громкости
+				//Ждём первого взаимодействия с Foundry, после которого браузер разрешает звук
+				await game.audio.unlock;
 				let normalized = await this.#getNormalizedAudio(file);
 				if (normalized) {
 					//Определение параметров
@@ -3537,26 +3545,29 @@ class Audio {
 					let gainNode = ctx.createGain();
 					//Нормализация громкости
 					source.buffer = normalized.buffer;
-					//Итоговая громкость = базовая громкость ползунков * коэффициент выравнивания файла
+					//Итоговая громкость учитывает коэффициент выравнивания файла
 					gainNode.gain.setValueAtTime(baseVolume * normalized.normGain, ctx.currentTime);
 					source.connect(gainNode);
 					gainNode.connect(destination);
 					source.start(0);
 				} else {
 					//Возврат на стандартный плеер, если файл не удалось декодировать
-					await foundry.audio.AudioHelper.play({src: file, volume: baseVolume, autoplay: true, loop: false}, false);
+					let player = new window.Audio(file);
+					player.volume = baseVolume;
+					await player.play();
 				};
 			};
-			//Если указано воспроизведение с задержкой
-			if (context.delay && context.delay > 0) {
-				setTimeout(executePlay, context.delay);
-			//Если не указано воспроизведение с задержкой
-			} else {
-				executePlay();
-			};
+			//Ошибки загрузки и воспроизведения приходят асинхронно, в том числе после задержки
+			let play = () => executePlay().catch(error => {
+				if (game.settings.get("wfrp4e-tools", "debug")) {
+					console.debug(...debugMessage, "Audio playLocal Error:", context.file, error);
+				}
+			});
+			if (context.delay > 0) {setTimeout(play, context.delay)}
+			else {play()};
 		} catch (err) {
-			console.warn(...debugMessage, "Audio playLocal Error:", err);
-		}
+			if (game.settings.get("wfrp4e-tools", "debug")) {console.debug(...debugMessage, "Audio playLocal Error:", context.file, err)};
+		};
 	};
 
 	/**
@@ -3570,14 +3581,18 @@ class Audio {
 		//Преобразование контекста в массив
 		let list = Array.isArray(contexts) ? contexts : [contexts];
 
-		for (let ctx of list) {
-			//Пропуск при отсутствии контекста или его параметров
-			if (!ctx || !ctx.category || !ctx.keys) {continue};
-			//Запуск звука локально
-			this.playLocal(ctx);
-			//Если звук глобальный - вызов его по сокету
-			if (ctx.global !== false) {
-				game.socket.emit("module.wfrp4e-tools", { name: "playContextAudio", args: [ctx] });
+		for (let context of list) {
+			if (!context?.category || !context.keys) {continue};
+			//Клиент, вызвавший событие, один раз выбирает вариант из каталога.
+			let file = this.resolveSoundFile(context.category, context.keys);
+			if (!file) {
+				if (game.settings.get("wfrp4e-tools", "debug")) {console.debug(...debugMessage, game.i18n.localize("WFRP4E.Tools.Sounds.Miss"), context.category, context.keys)};
+				continue;
+			};
+			let playback = {...context, file};
+			this.playLocal(playback);
+			if (context.global !== false) {
+				game.socket.emit("module.wfrp4e-tools", {name: "playContextAudio", args: [playback]});
 			};
 		};
 	};
@@ -4163,8 +4178,8 @@ Hooks.on("combatStart", () => {
 	if (game.user.isGM) {Audio.playContextAudio({category: "combat", keys: ["combat_start", "round_start", "round"], global: true})};
 });
 //Смена раунда
-Hooks.on("updateCombat", (combat, changed) => {
-	if (game.user.isGM && changed.round && changed.round > 1) {
+Hooks.on("updateCombat", (combat, changed, options, userId) => {
+	if (userId === game.user.id && changed.round && changed.round > 1) {
 		Audio.playContextAudio({category: "combat", keys: ["round_start", "round"], global: true});
 	};
 	if (Object.hasOwn(changed, "round") && typeof changed.round === "number") {
@@ -4269,79 +4284,137 @@ async function resolveSocket(func) {
 		return;
 	};
 };
+//Добавление подсказки в окно проверки
+Hooks.on("renderRollDialog", (dialog, html) => {
+	let button = html.querySelector("footer button[type='submit']");
+	if (!button || !dialog.actor || !dialog.fields) {return};
+	//Определение параметров
+	let {actor, data, fields} = dialog;
+	let config = game.wfrp4e.config;
+	let characteristic = fields.characteristic ?? data.characteristic;
+	let skill = data.skill;
+	let baseTarget = data.target;
+	let fixedTarget = fields.target ?? data.target;
+	let hasDialogTarget = Boolean(data.prayer || (data.spell && data.target != null));
+	if (hasDialogTarget) {baseTarget = Number(fixedTarget)};
+	//Оружие и особенности используют навык, который определяет сама система
+	if (data.weapon || data.trait) {
+		let attackItem = data.weapon || data.trait;
+		skill = attackItem.system.getSkillToUse(actor);
+		if (data.weapon) {characteristic = data.weapon.system.attackType === "ranged" ? "bs" : "ws"};
+	};
+	//Для чтения заклинания и молитвы система заранее вычисляет базовое значение
+	if (baseTarget == null) {
+		if (skill && skill.id !== "unknown" && skill.total) {
+			let changesCharacteristic = !data.weapon && !data.trait && !data.spell
+				&& characteristic && characteristic !== skill.characteristic?.key;
+			baseTarget = changesCharacteristic
+				? actor.characteristics[characteristic]?.value + skill.advances.value
+				: skill.total.value;
+		} else {
+			if (actor.type === "vehicle" && !skill && !data.weapon && !data.trait && !data.spell) {characteristic = "t"};
+			baseTarget = actor.characteristics[characteristic]?.value;
+		};
+	};
+	//Подсчёт значений
+	let modifier = Number(fields.modifier ?? 0);
+	let difficultyValue = typeof fields.difficulty === "string"
+		? config.difficultyModifiers[fields.difficulty]
+		: fields.difficulty;
+	let difficulty = Number(difficultyValue ?? 0);
+	let opposedModifier = Number((fields.postOpposedModifiers ?? data.postOpposedModifiers)?.target ?? 0);
+	//У заклинаний и молитв заданный порог участвует в расчёте как базовый
+	let finalTarget = baseTarget + modifier + difficulty + opposedModifier;
+	if (fixedTarget && !hasDialogTarget) {finalTarget = Number(fixedTarget)}
+	if (!Number.isFinite(finalTarget)) {return};
+	//Итоговый текст
+	let localize = key => game.i18n.localize(key);
+	let signed = value => value > 0 ? "+" + value : String(value);
+	let targetLabel = localize("WFRP4E.Tools.RollDialog.Target");
+	let details = [targetLabel + ": " + finalTarget];
+	if (Number.isFinite(baseTarget)) {details.push(localize("WFRP4E.Tools.RollDialog.BaseTarget") + ": " + baseTarget)};
+	details.push(localize("Difficulty") + ": " + signed(difficulty));
+	details.push(localize("Modifier") + ": " + signed(modifier + opposedModifier));
+	details.push(localize("DIALOG.SLBonus") + ": " + signed(fields.slBonus ?? 0));
+	details.push(localize("DIALOG.SuccessBonus") + ": " + signed(fields.successBonus ?? 0));
+	let label = button.querySelector("span") ?? button;
+	label.textContent = localize("Roll") + " (" + finalTarget + ")";
+	button.dataset.tooltip = details.filter(Boolean).join("<br>");
+});
 //Фикс отображения случайных изображений токенов (*) и рендера карточек при удалённом токене/актёре
+function getChatTokenImage(message) {
+	let unknownImage = "systems/wfrp4e/tokens/unknown.png";
+	let isImage = path => typeof path === "string" && path.length > 0
+		&& !path.includes("*") && !path.includes("?") && !/\{[^}]*,[^}]*\}/.test(path);
+	let speakers = [message.speaker, message.system?.testData?.context?.speaker];
+	let actor;
+	let referencesToken = false;
+	for (let speaker of speakers) {
+		if (!speaker) {continue};
+		actor ??= game.actors.get(speaker.actor);
+		if (!speaker.scene || !speaker.token) {continue};
+		referencesToken = true;
+		let scene = game.scenes.get(speaker.scene);
+		let token = scene?.tokens.get(speaker.token);
+		if (token?.hidden) {return unknownImage}
+		if (isImage(token?.texture?.src)) {return token.texture.src}
+		actor ??= token?.actor;
+	};
+	//Путь до изображения сохраняется вместе с броском и переживает удаление токена со сцены
+	let savedImage = message.flags?.wfrp4eTools?.tokenImg;
+	if (isImage(savedImage)) {return savedImage}
+	if (!referencesToken && actor && canvas?.ready) {
+		let activeToken = actor.getActiveTokens()[0]?.document;
+		if (activeToken?.hidden) {return unknownImage};
+		if (isImage(activeToken?.texture?.src)) {return activeToken.texture.src};
+	};
+	let prototypeImage = actor?.prototypeToken?.texture?.src;
+	if (isImage(prototypeImage)) {return prototypeImage};
+	return isImage(actor?.img) ? actor.img : unknownImage;
+};
+
 Hooks.once("setup", () => {
-	//Фикс метода по определению speaker
-	if (typeof WFRP_Utility !== "undefined") {WFRP_Utility.getSpeaker = Utility.getSpeaker};
-	let isWildcard = (p) => typeof p === "string" && (p.includes("*") || p.includes("?") || /\{[^}]*,[^}]*\}/.test(p));
-	let patched = new Set();
-	for (let model of Object.values(CONFIG.ChatMessage.dataModels || {})) {
-		let proto = model?.prototype;
-		if (!proto || typeof proto.getHeaderToken !== "function" || patched.has(proto)) {continue};
-		patched.add(proto);
-		proto.getHeaderToken = async function() {
-			let speaker = this.testData?.context?.speaker || this.parent?.speaker;
-			//Ищем реальный TokenDocument напрямую в сценах (работает до прогрузки canvas и на других сценах)
-			let token = (speaker?.scene && speaker?.token)
-				? game.scenes.get(speaker.scene)?.tokens?.get(speaker.token)
-				: null;
-			let actor = token?.actor || (speaker?.actor ? game.actors.get(speaker.actor) : null);
-			if (!actor) {try {actor = this.test?.actor} catch (e) {}};
-			//Ищем активный токен актёра только если бросок не был привязан к конкретному (уже удалённому) токену
-			if (!token && !speaker?.token && actor) {token = actor.token || (canvas?.ready ? actor.getActiveTokens?.()?.[0]?.document : null) || null};
-			let path;
-			if (token) {path = token.hidden ? "systems/wfrp4e/tokens/unknown.png" : token.texture?.src}
-			//Если токен уже удалён со сцены, берём сохранённый при броске путь, иначе прототип
-			else {path = this.parent?.flags?.wfrp4eTools?.tokenImg || actor?.prototypeToken?.texture?.src};
-			//Если в пути всё равно осталась маска случайного изображения, заменяем на портрет актёра
-			if (!path || isWildcard(path)) {path = (actor?.img && !isWildcard(actor.img)) ? actor.img : "systems/wfrp4e/tokens/unknown.png"};
-			if (foundry.helpers?.media?.VideoHelper?.hasVideoExtension?.(path)) {path = await game.video.createThumbnail(path, {width: 50, height: 50})};
-			return path;
+	game.wfrp4e.utility.getSpeaker = Utility.getSpeaker;
+	let testMessage = CONFIG.ChatMessage.dataModels.test?.prototype;
+	if (!testMessage) {return};
+	testMessage.getHeaderToken = async function() {
+		let path = getChatTokenImage(this.parent);
+		if (foundry.helpers.media.VideoHelper.hasVideoExtension(path)) {
+			return game.video.createThumbnail(path, {width: 50, height: 50});
 		};
-		if (typeof proto.onRender === "function") {
-			proto.onRender = async function(html) {
-				let header = html.querySelector(".message-header");
-				if (!header) {return};
-				let div = document.createElement("div");
-				div.classList.add("message-token");
-				let image = document.createElement("img");
-				image.src = await this.getHeaderToken();
-				image.style.zIndex = 1;
-				div.appendChild(image);
-				let test = null;
-				try {test = this.test} catch (e) {};
-				let actor = test?.actor;
-				if (actor?.isMounted && actor.mount) {
-					let mountToken = canvas?.ready ? actor.mount.getActiveTokens?.()?.[0]?.document : null;
-					let mountSrc = mountToken?.texture?.src || actor.mount.prototypeToken?.texture?.src;
-					if (!mountSrc || isWildcard(mountSrc)) {mountSrc = (actor.mount.img && !isWildcard(actor.mount.img)) ? actor.mount.img : "systems/wfrp4e/tokens/unknown.png"};
-					div.classList.add("mounted");
-					let mount = document.createElement("img");
-					mount.src = mountSrc;
-					mount.style.zIndex = 0;
-					div.appendChild(mount);
-				};
-				header.insertBefore(div, header.firstChild);
-				try {warhammer.utility.replacePopoutTokens(html)} catch (e) {};
-			};
+		return path;
+	};
+	//Сохраняем портрет всадника и подложку скакуна даже после удаления токена со сцены
+	testMessage.onRender = async function(html) {
+		let header = html.querySelector(".message-header");
+		if (!header) {return};
+		let tokenImages = document.createElement("div");
+		tokenImages.classList.add("message-token");
+		let image = document.createElement("img");
+		image.src = await this.getHeaderToken();
+		image.style.zIndex = 1;
+		tokenImages.appendChild(image);
+		let actor;
+		try {actor = this.test?.actor} catch (error) {
+			if (game.settings.get("wfrp4e-tools", "debug")) {console.debug(...debugMessage, "Hooks:setup testMessage Error:", error)};
 		};
+		let mount = actor?.isMounted ? actor.mount : null;
+		if (mount) {
+			let mountImage = document.createElement("img");
+			mountImage.src = getChatTokenImage({speaker: {actor: mount.id}});
+			mountImage.style.zIndex = 0;
+			tokenImages.classList.add("mounted");
+			tokenImages.appendChild(mountImage);
+		};
+		header.prepend(tokenImages);
+		warhammer.utility.replacePopoutTokens(html);
 	};
 });
 //Сохранение фактической иконки токена при создании сообщения проверки (на случай последующего удаления токена со сцены)
 Hooks.on("preCreateChatMessage", (message) => {
-	if (message.type !== "test") {return};
-	let speaker = message.system?.testData?.context?.speaker || message.speaker;
-	let token = (speaker?.scene && speaker?.token)
-		? game.scenes.get(speaker.scene)?.tokens?.get(speaker.token)
-		: null;
-	if (!token && !speaker?.token && speaker?.actor && canvas?.ready) {token = game.actors.get(speaker.actor)?.getActiveTokens?.()?.[0]?.document};
-	let isWildcard = (p) => typeof p === "string" && (p.includes("*") || p.includes("?") || /\{[^}]*,[^}]*\}/.test(p));
-	let src = (token && !token.hidden) ? token.texture?.src : null;
-	if (!src || isWildcard(src)) {
-		let actor = token?.actor || (speaker?.actor ? game.actors.get(speaker.actor) : null);
-		if (actor?.img && !isWildcard(actor.img)) {src = actor.img};
+	if (message.type === "test") {
+		message.updateSource({"flags.wfrp4eTools.tokenImg": getChatTokenImage(message)});
 	};
-	if (src && !isWildcard(src)) {message.updateSource({"flags.wfrp4eTools.tokenImg": src})};
 });
 //Выполняется единожды при инициализации мира
 Hooks.once("init", () => {

@@ -99,6 +99,10 @@
 			"Reason": "{type} {class} амбиция",
 			"Notify": "{actors} {action} {type} {class} амбиция!"
 		},
+		"RollDialog": {
+			"Target": "Итоговый порог",
+			"BaseTarget": "Базовый порог"
+		},
 		"RollStats": {
 			"Title": "Статистика бросков",
 			"Tabs": {

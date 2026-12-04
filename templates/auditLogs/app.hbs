@@ -23,12 +23,7 @@
 		<tbody>
 			{{#each user.log}}
 			<tr data-index="{{@index}}">
-				<td style="font-style: italic;" data-tooltip="{{this.timeString}}" data-time="{{this.time}}">
-					{{#each this.timeDifference}}
-					<span style="display: block;">{{this}}</span>
-					{{/each}}
-					<span style="display: block;">{{localize 'WFRP4E.Tools.AuditLogs.Dialog.Times.Back'}}</span>
-				</td>
+				<td style="font-style: italic;" data-time="{{this.time}}">{{this.timeString}}</td>
 				<td style="font-weight: bold;" class="target">
 					{{#if this.item}}
 					{{#if this.actor}}
